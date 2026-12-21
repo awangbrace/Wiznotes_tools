@@ -7,6 +7,8 @@ import json
 import logging
 import time
 import re
+import base64
+import hashlib
 import requests
 from pathlib import Path
 from datetime import datetime
@@ -218,7 +220,7 @@ class NoteExporter:
 
         # 保存笔记内容
         note_path = current_path / safe_title
-        if note_type == 'collaboration' or note_title.lower().endswith('.md'):
+        if note_type == 'collaboration' or note_type == 'lite/markdown' or note_title.lower().endswith('.md'):
             # 修复：避免with_suffix在点号处截断文件名，直接拼接扩展名
             note_path = current_path / f"{safe_title}.md"
             if note_type == 'collaboration':
@@ -226,9 +228,10 @@ class NoteExporter:
                 html_content = self._clean_markdown_wrapping(html_content)
                 content = self._add_front_matter(html_content, note_info, tag_map)
             else:
-                # 提取<body>标签内的内容（去除headTrap等注释干扰）
+                # 提取<body>标签内的内容（去除headTrap等注释干扰），
+                # 按 Markdown 源文还原（不再走会吞图/吞链接/解码后吞 <...> 的纯文本剥离）
                 body_content = self._extract_body_content(html_content)
-                content = self._fix_html_to_text_conversion(body_content)
+                content = self._md_from_html(body_content, note_assets_dir.name, note_assets_dir)
                 content = self._clean_markdown_wrapping(content)
         else:
             note_path = current_path / f"{safe_title}.html"
@@ -450,6 +453,268 @@ class NoteExporter:
                 json.dump(checkpoint_data, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logging.error(f"保存断点失败: {e}")
+
+    def _md_from_html(self, html_content, assets_dir_name=None, assets_dir_path=None):
+        """把正文 HTML 还原为 Markdown 源文（用于 .md 标题 / lite/markdown 笔记）。
+
+        与 markdownify 不同：文本节点按 Markdown 源文原样保留，不做二次转义，
+        只把真正的 HTML 元素翻译成对应的 Markdown；从而保留代码里的 ``<`` ``>`` ``&``、
+        列表/表格/围栏缩进，并避免图片 (<img>) 和链接 (<a href>) 被剥掉。
+        data:image/...;base64 内联图片会落盘到 assets 目录并改为相对路径。
+        """
+        if not html_content:
+            return ""
+        try:
+            from bs4 import BeautifulSoup, NavigableString, Tag, Comment
+        except Exception:
+            logging.warning("beautifulsoup4 不可用，回退到旧版纯文本剥离")
+            return self._fix_html_to_text_conversion(html_content)
+
+        html_content = re.sub(r"<!--[\s\S]*?-->", "", html_content)
+        soup = BeautifulSoup(html_content, "html.parser")
+        root = soup.body if soup.body is not None else soup
+
+        block_tags = {
+            "div", "p", "section", "article", "header", "footer", "main",
+            "aside", "figure", "figcaption", "dl", "dt", "dd", "form",
+            "fieldset", "address",
+        }
+
+        block_like = block_tags | {
+            "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
+            "pre", "blockquote", "table", "tr", "hr",
+        }
+
+        def render_children(node):
+            parts = []
+            for c in node.children:
+                s = render(c)
+                if not s:
+                    continue
+                if isinstance(c, Tag) and (c.name or "").lower() in block_like \
+                        and parts and not parts[-1].endswith("\n"):
+                    parts.append("\n")
+                parts.append(s)
+            return "".join(parts)
+
+        def render_inline(node):
+            return re.sub(r"\s*\n\s*", " ", render_children(node)).strip()
+
+        def render_heading(node, level):
+            inner = render_inline(node)
+            if not inner:
+                return ""
+            return "#" * level + " " + inner + "\n"
+
+        def render_list(node, ordered, depth=0):
+            lines = []
+            idx = 1
+            for child in node.children:
+                if not isinstance(child, Tag) or child.name.lower() != "li":
+                    continue
+                inline_parts = []
+                nested = []
+                for c in child.children:
+                    if isinstance(c, Tag) and c.name.lower() in ("ul", "ol"):
+                        nested.append(c)
+                    else:
+                        inline_parts.append(render(c))
+                content = "".join(inline_parts).strip("\n")
+                prefix = "  " * depth + (f"{idx}. " if ordered else "- ")
+                text_lines = content.split("\n") if content else [""]
+                lines.append((prefix + text_lines[0]).rstrip())
+                for extra in text_lines[1:]:
+                    if extra.strip():
+                        lines.append("  " * (depth + 1) + extra.strip())
+                for nl in nested:
+                    sub = render_list(nl, nl.name.lower() == "ol", depth + 1)
+                    if sub:
+                        lines.append(sub.rstrip("\n"))
+                idx += 1
+            if not lines:
+                return ""
+            return "\n".join(lines) + "\n"
+
+        def render_table(node):
+            rows = []
+            for tr in node.find_all("tr"):
+                cells = []
+                for cell in tr.find_all(["th", "td"], recursive=False):
+                    txt = render_children(cell).strip()
+                    txt = re.sub(r"\s*\n+\s*", "<br>", txt).replace("|", "\\|")
+                    cells.append(txt)
+                if cells:
+                    rows.append(cells)
+            if not rows:
+                return ""
+            ncols = max(len(r) for r in rows)
+            rows = [r + [""] * (ncols - len(r)) for r in rows]
+            out = [
+                "| " + " | ".join(rows[0]) + " |",
+                "| " + " | ".join(["---"] * ncols) + " |",
+            ]
+            for r in rows[1:]:
+                out.append("| " + " | ".join(r) + " |")
+            return "\n" + "\n".join(out) + "\n"
+
+        def render_img(node):
+            src = (node.get("src") or "").strip()
+            alt = node.get("alt") or ""
+            if not src:
+                return ""
+            m = re.match(r"data:image/([A-Za-z0-9.+-]+);base64,(.*)", src, re.S)
+            if m:
+                if assets_dir_path is None:
+                    return ""
+                mime = m.group(1).lower()
+                ext = {
+                    "png": "png", "jpeg": "jpg", "jpg": "jpg", "gif": "gif",
+                    "webp": "webp", "bmp": "bmp", "svg+xml": "svg", "tiff": "tiff",
+                }.get(mime, "png")
+                try:
+                    raw = base64.b64decode(re.sub(r"\s+", "", m.group(2)), validate=False)
+                except Exception:
+                    return ""
+                name = f"inline-{hashlib.sha1(raw).hexdigest()[:16]}.{ext}"
+                try:
+                    assets_dir_path.mkdir(parents=True, exist_ok=True)
+                    p = assets_dir_path / name
+                    if not p.exists():
+                        p.write_bytes(raw)
+                except Exception as e:
+                    logging.warning(f"保存内联图片失败: {e}")
+                    return ""
+                src = f"{assets_dir_name}/{name}" if assets_dir_name else name
+            return f"![{alt}]({src})"
+
+        def render(node):
+            if isinstance(node, Comment):
+                return ""
+            if isinstance(node, NavigableString):
+                s = str(node)
+                # 美化排版 HTML 中块标签之间的纯空白文本节点：丢弃，避免引入空行
+                if not s.strip() and "\n" in s and isinstance(node.parent, Tag) \
+                        and any(isinstance(x, Tag) for x in node.parent.children):
+                    return ""
+                return s
+            if not isinstance(node, Tag):
+                return ""
+            name = (node.name or "").lower()
+            if name in ("style", "script", "head", "title", "meta", "link"):
+                return ""
+            if name == "br":
+                return "\n"
+            if name == "hr":
+                return "\n---\n"
+            if name == "img":
+                return render_img(node)
+            if name == "a":
+                inner = render_children(node).strip()
+                href = (node.get("href") or "").strip()
+                if href and inner:
+                    return f"[{inner}]({href})"
+                if href and not inner:
+                    return f"({href})"
+                return inner
+            if name in ("strong", "b"):
+                inner = render_children(node).strip()
+                if not inner:
+                    return ""
+                if inner.startswith("**") and inner.endswith("**"):
+                    return inner
+                return f"**{inner}**"
+            if name in ("em", "i"):
+                inner = render_children(node).strip()
+                if not inner:
+                    return ""
+                if inner.startswith("*") and inner.endswith("*") and not inner.startswith("**"):
+                    return inner
+                return f"*{inner}*"
+            if name in ("del", "s", "strike"):
+                inner = render_children(node).strip()
+                return f"~~{inner}~~" if inner else ""
+            if name == "code":
+                text = node.get_text()
+                if not text:
+                    return ""
+                runs = [len(x) for x in re.findall(r"`+", text)]
+                fence = "`" * (max(runs, default=0) + 1)
+                pad = " " if text.startswith("`") or text.endswith("`") else ""
+                return f"{fence}{pad}{text}{pad}{fence}"
+            if name == "pre":
+                # WizNote 有时把富文本（含图片/表格/嵌套 pre）也包在 <pre> 里，
+                # 这类不是代码块，按普通结构递归还原，避免图片等内容被当纯文本丢掉。
+                if node.find(["img", "table", "ul", "ol", "pre",
+                              "h1", "h2", "h3", "h4", "h5", "h6"]) is not None:
+                    return render_children(node).rstrip("\n") + "\n"
+                text = node.get_text()
+                text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
+                lang = ""
+                code_el = node.find("code")
+                if code_el is not None:
+                    for cls in (code_el.get("class") or []):
+                        if cls.startswith("language-"):
+                            lang = cls[len("language-"):]
+                            break
+                        if cls.startswith("lang-"):
+                            lang = cls[len("lang-"):]
+                            break
+                runs = [len(x) for x in re.findall(r"`+", text)]
+                fence = "`" * max(3, max(runs, default=0) + 1)
+                body = text.strip("\n")
+                return f"{fence}{lang}\n{body}\n{fence}\n"
+            if re.fullmatch(r"h[1-6]", name):
+                return render_heading(node, int(name[1]))
+            if name in ("ul", "ol"):
+                return render_list(node, name == "ol")
+            if name == "li":
+                inner = render_children(node).strip()
+                return f"- {inner}\n" if inner else ""
+            if name == "blockquote":
+                inner = render_children(node).strip("\n")
+                if not inner:
+                    return ""
+                quoted = [("> " + l if l.strip() else ">") for l in inner.split("\n")]
+                return "\n".join(quoted) + "\n"
+            if name == "table":
+                return render_table(node)
+            if name in block_tags:
+                return render_children(node).rstrip("\n") + "\n"
+            # span / font / u / sup / sub 等行内元素：原样保留子内容
+            return render_children(node)
+
+        text = render(root)
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
+
+        # 围栏外压缩连续空行（保留围栏内代码行与缩进）
+        lines = text.split("\n")
+        out = []
+        in_fence = False
+        prev_blank = False
+        for ln in lines:
+            stripped = ln.strip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+                out.append(ln)
+                prev_blank = False
+                continue
+            if in_fence:
+                out.append(ln)
+                prev_blank = False
+                continue
+            if stripped == "":
+                if prev_blank:
+                    continue
+                out.append("")
+                prev_blank = True
+                continue
+            prev_blank = False
+            out.append(ln)
+        while out and out[0].strip() == "":
+            out.pop(0)
+        while out and out[-1].strip() == "":
+            out.pop()
+        return "\n".join(out)
 
     def _fix_html_to_text_conversion(self, html_content):
         """修复HTML转文本时的换行符处理
