@@ -233,6 +233,7 @@ def main():
         sys.exit(0)
     except Exception as e:
         logging.error(f"程序执行失败: {e}")
+        sys.exit(1)
 
 
 if __name__ == '__main__':
