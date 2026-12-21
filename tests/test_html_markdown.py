@@ -147,6 +147,8 @@ def main():
         assert "version: 3" in result
         assert "readCount: 12" in result
         assert "attachmentCount: 1" in result
+        # accessed 会随下载动作变化，不写入镜像 front matter，避免每轮产生时间戳噪声提交
+        assert "accessed:" not in result
         # 验证时间戳已转换成格式化日期
         assert "2021-" in result
         # 验证正文在 Front Matter 之后

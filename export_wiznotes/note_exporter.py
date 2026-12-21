@@ -305,10 +305,9 @@ class NoteExporter:
         front_matter.append(f"keywords: {note_info.get('keywords', '')}")
         created = note_info.get('created', '')
         modified = note_info.get('modified', '')
-        accessed = note_info.get('accessed', '')
         front_matter.append(f"created: {parse_timestamp(created) if created else ''}")
         front_matter.append(f"modified: {parse_timestamp(modified) if modified else ''}")
-        front_matter.append(f"accessed: {parse_timestamp(accessed) if accessed else ''}")
+        # 不写入 accessed：下载动作本身会刷新该时间戳，会让每轮全量同步产生纯时间戳 diff。
         tags = note_info.get('tags', '')
         tag_names = []
         if tags:
